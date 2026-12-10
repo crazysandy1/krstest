@@ -66,3 +66,15 @@ npx vercel link
 npx vercel env pull .env.local
 npx vercel dev
 ```
+
+## Sessions
+
+- Sign-in is remembered on the device (all tabs, survives reloads and closing
+  the browser). `GET /api/session` resumes it and renews the token.
+- The session ends after 20 minutes without activity in any tab. A warning
+  shows 2 minutes before. On a sleeping phone or background tab, the app checks
+  the time when you come back and signs out if 20 minutes have passed.
+- Signing out in one tab signs out every tab on that device.
+- A user deleted from the Users list cannot resume a remembered session.
+- **⟳ Sync** in the header saves pending changes and loads the latest data from
+  the database immediately (automatic sync still runs every 15 seconds).
