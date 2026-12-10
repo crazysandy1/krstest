@@ -2962,7 +2962,21 @@ async function idbSetData(payload){
 const API_ON=/^https?:$/.test(location.protocol);
 const SYNC_COLLECTIONS=['tenders','lois','bgs','users','pqBids','scrutinies','cpcRecords','coRecords','pnRecords','blacklists'];
 const SYNC_POLL_MS=15000;
-let apiToken=sessionStorage.getItem('API_TOKEN')||null;
+// Remembered login: token + last-activity time live in localStorage (shared by all tabs,
+// survives reloads). The session ends after INACTIVITY_TIMEOUT_MS without activity.
+const LS_TOKEN='API_TOKEN',LS_LAST_ACTIVITY='LAST_ACTIVITY';
+function lsGet(k){try{return localStorage.getItem(k);}catch(_){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(_){}}
+function lsDel(k){try{localStorage.removeItem(k);}catch(_){}}
+let apiToken=lsGet(LS_TOKEN);
+function setApiToken(t){apiToken=t||null;if(t)lsSet(LS_TOKEN,t);else lsDel(LS_TOKEN);}
+function tokenExp(t){try{return JSON.parse(atob(t.split('.')[0].replace(/-/g,'+').replace(/_/g,'/'))).exp||0;}catch(_){return 0;}}
+let _lastActivityWrite=0;
+function markActivity(force){
+  const now=Date.now();
+  if(force||now-_lastActivityWrite>5000){_lastActivityWrite=now;lsSet(LS_LAST_ACTIVITY,String(now));}
+}
+function lastActivityAge(){const t=parseInt(lsGet(LS_LAST_ACTIVITY)||'0',10);return t?Date.now()-t:Infinity;}
 let apiPushTimer=null,apiPending=null,apiPushing=false,apiForceNext=false;
 let syncVersion=null;      // server version our data is based on
 let syncBase=null;         // copy of the server data at syncVersion (merge base)
@@ -3030,13 +3044,39 @@ function syncSetStatus(txt,color){
     const host=document.getElementById('userLabel');if(!host)return;
     el=document.createElement('span');el.id='syncStatus';el.style.cssText='margin-left:8px;font-size:11px;font-weight:600;white-space:nowrap';
     host.after(el);
+    if(API_ON){
+      const b=document.createElement('button');b.id='syncNowBtn';b.type='button';b.textContent='⟳ Sync';
+      b.title='Save pending changes and load the latest data from the database now';
+      b.style.cssText='margin-left:6px;padding:2px 8px;font-size:11px;font-weight:600;border-radius:4px;cursor:pointer';
+      b.onclick=()=>syncNow();
+      el.after(b);
+    }
   }
   el.textContent=txt;el.style.color=color||'';
 }
 function syncExpired(){
-  apiToken=null;sessionStorage.removeItem('API_TOKEN');stopSyncPolling();
+  setApiToken(null);stopSyncPolling();
   syncSetStatus('● offline','#dc2626');
   showToast('Session expired — sign out and sign in again to keep saving to the database.','error');
+}
+// Manual "Sync now": push pending changes, then load the latest copy from the database
+async function syncNow(){
+  if(!apiToken){showToast('Not connected to the database — sign in again.','error');return;}
+  const btn=document.getElementById('syncNowBtn');if(btn){btn.disabled=true;btn.textContent='⟳ Syncing…';}
+  try{
+    if(apiPending||apiPushing){await apiPushNow();}
+    const ok=await syncPull(true);
+    if(ok!==false)showToast('✅ Synced with database','success');
+  }finally{if(btn){btn.disabled=false;btn.textContent='⟳ Sync';}}
+}
+// Renew the token when less than 6h of its 12h life is left
+async function syncRenewToken(){
+  if(!apiToken||tokenExp(apiToken)-Date.now()>6*3600*1000)return;
+  try{
+    const r=await fetch('/api/session?data=0',{headers:{'Authorization':'Bearer '+apiToken},cache:'no-store'});
+    if(r.ok){const j=await r.json();if(j.token)setApiToken(j.token);}
+    else if(r.status===401)syncExpired();
+  }catch(_){}
 }
 async function apiPushNow(){
   if(apiPushTimer){clearTimeout(apiPushTimer);apiPushTimer=null;}
@@ -3094,33 +3134,49 @@ function apiPushSoon(payload){
   apiPushTimer=setTimeout(apiPushNow,800);
 }
 // Pull newer server data (another user/device saved)
-async function syncPull(){
-  if(!apiToken||apiPushing||apiPending||document.hidden)return;
-  if(document.querySelector('.modal-overlay.open'))return;   // don't swap data under an open form
+async function syncPull(force){
+  force=force===true;
+  if(!apiToken||apiPushing||apiPending)return;
+  if(!force&&(document.hidden||document.querySelector('.modal-overlay.open')))return;   // don't swap data under an open form
   try{
-    const r=await fetch('/api/data?since='+encodeURIComponent(syncVersion??''),{headers:{'Authorization':'Bearer '+apiToken},cache:'no-store'});
-    if(r.status===204||r.status===404)return;
-    if(r.status===401){syncExpired();return;}
-    if(!r.ok)return;
+    const url=force?'/api/data':'/api/data?since='+encodeURIComponent(syncVersion??'');
+    const r=await fetch(url,{headers:{'Authorization':'Bearer '+apiToken},cache:'no-store'});
+    if(r.status===204||r.status===404){if(force)syncSetStatus('● synced','#16a34a');return true;}
+    if(r.status===401){syncExpired();return false;}
+    if(!r.ok){if(force)showToast('Sync failed (HTTP '+r.status+')','error');return false;}
     const data=await r.json();
-    if(apiPending||apiPushing||data.version===syncVersion)return;
+    if(apiPending||apiPushing)return true;
+    if(data.version===syncVersion&&!force)return true;
     syncApply(data);syncSetBase(data,data.version);
     await idbSetData({...data,version:'4',lastBackupTime});
     syncRefreshView();
     syncSetStatus('● synced','#16a34a');
     addLog('🔄 Updated with latest changes from database');
-  }catch(e){console.warn('syncPull',e);}
+    return true;
+  }catch(e){console.warn('syncPull',e);if(force)showToast('Sync failed: '+e.message,'error');return false;}
 }
 function startSyncPolling(){
   stopSyncPolling();
-  syncPollTimer=setInterval(syncPull,SYNC_POLL_MS);
+  syncPollTimer=setInterval(()=>{
+    if(currentUser&&checkInactivityExpired())return;
+    syncPull();syncRenewToken();
+  },SYNC_POLL_MS);
 }
 function stopSyncPolling(){if(syncPollTimer){clearInterval(syncPollTimer);syncPollTimer=null;}}
+// Timers are paused on sleeping phones / background tabs, so also check elapsed time on wake
+function checkInactivityExpired(){
+  if(!currentUser||lastActivityAge()<INACTIVITY_TIMEOUT_MS)return false;
+  _lockDueToInactivity();return true;
+}
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){if(apiPending)apiPushNow();}   // flush before the tab goes to background
-  else syncPull();
+  else if(!checkInactivityExpired())syncPull();
 });
-window.addEventListener('focus',()=>syncPull());
+window.addEventListener('focus',()=>{if(!checkInactivityExpired())syncPull();});
+// Sign-out in another tab signs this tab out too
+window.addEventListener('storage',e=>{
+  if(e.key===LS_TOKEN&&!e.newValue&&currentUser){apiPending=null;doLogout();}
+});
 window.addEventListener('beforeunload',e=>{
   if(apiPending||apiPushing){apiPushNow();e.preventDefault();e.returnValue='Changes are still being saved to the database.';return e.returnValue;}
 });
@@ -3132,7 +3188,7 @@ async function apiLogin(username,password){
     if(r.status===401)return {ok:false};
     if(!r.ok){console.warn('apiLogin HTTP',r.status,await r.text());return null;}
     const j=await r.json();
-    apiToken=j.token;sessionStorage.setItem('API_TOKEN',j.token);
+    setApiToken(j.token);markActivity(true);
     return {ok:true,user:j.user,data:j.data};
   }catch(e){console.warn('apiLogin',e);return null;}
 }
@@ -3503,10 +3559,11 @@ window.addEventListener('load',async()=>{
   }
 
   applyAppSettings();   // v109 — apply saved renames / theme before the login screen shows
-  document.getElementById('loadingOverlay').style.display='none';
-  document.getElementById('authScreen').style.display='flex';
   updateStorageBar();
   startAutoBackupTimer();
+  if(await tryResumeSession())return;   // remembered login, still active
+  document.getElementById('loadingOverlay').style.display='none';
+  document.getElementById('authScreen').style.display='flex';
 });
 function setMsg(m){document.getElementById('loadingMsg').textContent=m;}
 function startClock(){
@@ -3629,7 +3686,13 @@ async function doLogin(){
   // Offline / fallback: validate against local users array
   if(!usr)usr=users.find(x=>x.username.toUpperCase()===u&&x.password===p);
   if(!usr){document.getElementById('authError').textContent='Invalid credentials.';return;}
+  enterApp(usr);
+}
+// Shows the app for a signed-in user (fresh sign-in or remembered session)
+function enterApp(usr){
   currentUser=usr;
+  markActivity(true);
+  document.getElementById('loadingOverlay').style.display='none';
   document.getElementById('authScreen').style.display='none';
   document.getElementById('app').style.display='block';
   document.getElementById('userLabel').textContent=`👤 ${usr.username} (${usr.role})`;
@@ -3646,10 +3709,42 @@ async function doLogin(){
     }
   },4000);
 }
+// Remembered login: on page load, resume the session if it is still valid and active
+async function tryResumeSession(){
+  if(!API_ON||!apiToken)return false;
+  if(lastActivityAge()>=INACTIVITY_TIMEOUT_MS||tokenExp(apiToken)<=Date.now()){
+    setApiToken(null);lsDel(LS_LAST_ACTIVITY);
+    const errEl=document.getElementById('authError');
+    if(errEl){errEl.style.color='var(--warning)';errEl.textContent='🔒 Session ended after 20 min of inactivity. Please sign in again.';}
+    return false;
+  }
+  setMsg('Restoring your session...');
+  try{
+    const r=await fetch('/api/session',{headers:{'Authorization':'Bearer '+apiToken},cache:'no-store'});
+    if(r.status===401){setApiToken(null);return false;}
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();
+    setApiToken(j.token);
+    if(j.data)applyServerData(j.data);else{syncBase=null;syncVersion=null;}
+    const usr=users.find(x=>String(x.username).toUpperCase()===String(j.user.username).toUpperCase())||j.user;
+    enterApp(usr);
+    addLog('🔑 Session restored');
+    return true;
+  }catch(e){
+    // Server unreachable: resume on local data, saving resumes when the server is back
+    console.warn('tryResumeSession',e);
+    try{
+      const p=JSON.parse(atob(apiToken.split('.')[0].replace(/-/g,'+').replace(/_/g,'/')));
+      const usr=users.find(x=>String(x.username).toUpperCase()===p.u);
+      if(usr){enterApp(usr);addLog('⚠ Database unreachable — working offline on local data.');return true;}
+    }catch(_){}
+    return false;
+  }
+}
 async function doLogout(){
   if(apiPending||apiPushing){try{await apiPushNow();}catch(_){}}
   stopSyncPolling();syncBase=null;syncVersion=null;
-  apiToken=null;sessionStorage.removeItem('API_TOKEN');
+  setApiToken(null);lsDel(LS_LAST_ACTIVITY);
   stopInactivityTimer();   // ← clean up timers & event listeners
   currentUser=null;
   resetUIForNewSession();
@@ -12461,7 +12556,8 @@ const _ACTIVITY_EVENTS = ['mousemove','mousedown','keydown','touchstart','scroll
 
 function _onUserActivity(){
   if(!currentUser) return;   // not logged in — nothing to reset
-  resetInactivityTimer();
+  markActivity();            // shared with other tabs and with the next page load
+  if(_inactivityWarnTimer||_inactivityLockTimer) resetInactivityTimer();
 }
 
 function startInactivityTimer(){
@@ -12531,6 +12627,15 @@ function _fmtSecs(s){
 }
 
 function _lockDueToInactivity(){
+  // Still active in another tab? Then only restart this tab's timers.
+  const age=lastActivityAge();
+  if(age<INACTIVITY_TIMEOUT_MS-5000){
+    _clearInactivityTimers();_hideSessionWarning();
+    const left=INACTIVITY_TIMEOUT_MS-age;
+    _inactivityWarnTimer=setTimeout(()=>_showSessionWarning(Math.round(INACTIVITY_WARN_MS/1000)),Math.max(0,left-INACTIVITY_WARN_MS));
+    _inactivityLockTimer=setTimeout(()=>{_hideSessionWarning();_lockDueToInactivity();},left);
+    return;
+  }
   stopInactivityTimer();
   const prev=currentUser?currentUser.username:'';
   doLogout();
