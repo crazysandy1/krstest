@@ -9,9 +9,17 @@
 - `GET /api/data` and `POST /api/data` read and save the full data document.
   Both need the session token.
 - In the browser, the app still keeps a local copy in IndexedDB. Every change is
-  sent to the database 2 seconds later.
+  sent to the database about 1 second later.
+- Live sync between devices: every 15 seconds, and when you switch back to the
+  tab, the app loads changes that other users saved and refreshes the screen.
+- Two people editing at the same time: the server keeps a version number. If
+  someone else saved first, the app merges by record: your added, edited or
+  deleted records are kept, and other records take the other person's version.
+  If both people edit the same record, the later save wins for that record.
+- The status next to your user name shows: saved, saving, unsaved, not saved
+  (retries every 10 seconds) or offline (session expired: sign in again).
 - Tables (created automatically on first use):
-  - `app_state`: one row with the latest data.
+  - `app_state`: one row with the latest data and its version number.
   - `app_snapshots`: one permanent copy per hour, for history.
 
 ## 1. Deploy to Vercel

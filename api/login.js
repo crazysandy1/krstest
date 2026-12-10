@@ -33,7 +33,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       token: issueToken(user),
       user,
-      data: state ? { ...state.data, savedAt: state.saved_at } : null,
+      data: state ? { ...state.data, savedAt: state.saved_at, version: Number(state.version) } : null,
     });
   } catch (e) {
     return res.status(500).json({ error: e.message });
