@@ -1,0 +1,10 @@
+# Deploy only the app and API. Backups contain user passwords: never upload them.
+*
+!index.html
+!api
+!api/**
+!lib
+!lib/**
+!package.json
+!package-lock.json
+!vercel.json
