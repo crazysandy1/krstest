@@ -2954,50 +2954,57 @@ async function idbSetData(payload){
   });
 }
 
-// ── Cloud sync (Vercel /api/data) — active only when served over http(s) ────
-const CLOUD_ON=/^https?:$/.test(location.protocol);
-let cloudPushTimer=null,cloudPending=null;
-function cloudKey(){
-  let k=localStorage.getItem('CLOUD_SYNC_KEY');
-  if(!k&&CLOUD_ON){k=(prompt('Enter cloud sync key (SYNC_KEY) to enable cloud storage:')||'').trim();if(k)localStorage.setItem('CLOUD_SYNC_KEY',k);}
-  return k;
-}
-async function cloudPull(){
-  if(!CLOUD_ON)return null;
-  const k=cloudKey();if(!k)return null;
+// ── Server database (Vercel /api) — active only when served over http(s) ────
+const API_ON=/^https?:$/.test(location.protocol);
+let apiToken=sessionStorage.getItem('API_TOKEN')||null;
+let apiPushTimer=null,apiPending=null;
+async function apiPushNow(){
+  const payload=apiPending;apiPending=null;apiPushTimer=null;
+  if(!payload||!apiToken)return;
   try{
-    const r=await fetch('/api/data',{headers:{'x-sync-key':k},cache:'no-store'});
-    if(r.status===401){localStorage.removeItem('CLOUD_SYNC_KEY');showToast&&showToast('Cloud sync key wrong — reload to re-enter.','error');return null;}
-    if(!r.ok)return null;
-    return await r.json();
-  }catch(e){console.warn('cloudPull',e);return null;}
+    const r=await fetch('/api/data',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiToken},body:JSON.stringify(payload)});
+    if(r.ok){addLog('🗄 Saved to database');return;}
+    if(r.status===401){apiToken=null;sessionStorage.removeItem('API_TOKEN');showToast('Session expired — sign in again to keep saving to the database.','error');}
+    else addLog('❌ Database save failed: HTTP '+r.status+' '+(await r.text()).slice(0,120));
+  }catch(e){addLog('❌ Database save failed: '+e.message);}
 }
-async function cloudPushNow(){
-  const payload=cloudPending;cloudPending=null;cloudPushTimer=null;
-  const k=localStorage.getItem('CLOUD_SYNC_KEY');if(!payload||!k)return;
-  try{
-    const r=await fetch('/api/data',{method:'POST',headers:{'Content-Type':'application/json','x-sync-key':k},body:JSON.stringify(payload)});
-    addLog(r.ok?'☁ Saved to cloud':'❌ Cloud save failed: HTTP '+r.status);
-  }catch(e){addLog('❌ Cloud save failed: '+e.message);}
-}
-function cloudPushSoon(payload){
-  if(!CLOUD_ON)return;
-  cloudPending=payload;
-  if(cloudPushTimer)clearTimeout(cloudPushTimer);
-  cloudPushTimer=setTimeout(cloudPushNow,3000);
+function apiPushSoon(payload){
+  if(!API_ON||!apiToken)return;
+  apiPending=payload;
+  if(apiPushTimer)clearTimeout(apiPushTimer);
+  apiPushTimer=setTimeout(apiPushNow,2000);
 }
 window.addEventListener('beforeunload',()=>{
-  if(!cloudPending)return;
-  const k=localStorage.getItem('CLOUD_SYNC_KEY');if(!k)return;
-  fetch('/api/data',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','x-sync-key':k},body:JSON.stringify(cloudPending)}).catch(()=>{});
+  if(!apiPending||!apiToken)return;
+  fetch('/api/data',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiToken},body:JSON.stringify(apiPending)}).catch(()=>{});
 });
+// Returns {ok:true,user,data} | {ok:false} (bad credentials) | null (server unreachable)
+async function apiLogin(username,password){
+  if(!API_ON)return null;
+  try{
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
+    if(r.status===401)return {ok:false};
+    if(!r.ok){console.warn('apiLogin HTTP',r.status,await r.text());return null;}
+    const j=await r.json();
+    apiToken=j.token;sessionStorage.setItem('API_TOKEN',j.token);
+    return {ok:true,user:j.user,data:j.data};
+  }catch(e){console.warn('apiLogin',e);return null;}
+}
+function applyServerData(data){
+  tenders=data.tenders||[];lois=data.lois||[];bgs=data.bgs||[];
+  if(data.users&&data.users.length)users=data.users;
+  pqBids=data.pqBids||[];scrutinies=data.scrutinies||[];cpcRecords=data.cpcRecords||[];
+  coRecords=data.coRecords||[];pnRecords=data.pnRecords||[];blacklists=data.blacklists||[];
+  if(data.appSettings)appSettings=setNorm(data.appSettings);
+  idbSetData({...data,version:'4'}).catch(()=>{});
+}
 
 // ── Core save / load — IndexedDB primary store ──────────────────────────────
 async function saveData(){
   try{
     const payload={version:'4',savedAt:new Date().toISOString(),lastBackupTime,tenders,lois,bgs,users,pqBids,scrutinies,cpcRecords,coRecords,pnRecords,blacklists,appSettings};
     await idbSetData(payload);
-    cloudPushSoon(payload);
+    apiPushSoon(payload);
     lastSaveTime=Date.now();
     updateStorageBar();
     return true;
@@ -3295,16 +3302,7 @@ function startAutoBackupTimer(){
 window.addEventListener('load',async()=>{
   setMsg('Loading data...');
   try{
-    let data=await loadFromStorage();
-    // Cloud copy wins when it is newer than the local copy (or local is empty)
-    setMsg('Checking cloud...');
-    const cloud=await cloudPull();
-    if(cloud&&Array.isArray(cloud.tenders)){
-      const ts=d=>Date.parse(d?.savedAt||d?.exportedAt||0)||0;
-      if(!data||!data.tenders?.length||ts(cloud)>ts(data)){
-        data=cloud;await idbSetData(cloud);addLog('☁ Loaded latest data from cloud');
-      }
-    }
+    const data=await loadFromStorage();
     if(data&&(data.tenders?.length>0||data.lois?.length>0||data.bgs?.length>0||data.users?.length>0)){
       // Normal load — IDB has data
       tenders=data.tenders||[];lois=data.lois||[];bgs=data.bgs||[];users=data.users||[];
@@ -3470,8 +3468,23 @@ async function doLogin(){
     errEl.textContent='';
   }
 
-  // Now validate credentials against (possibly just-restored) users array
-  const usr=users.find(x=>x.username.toUpperCase()===u&&x.password===p);
+  // Online: the database is the source of truth for users and data
+  let usr=null;
+  if(API_ON){
+    const errEl=document.getElementById('authError');
+    errEl.style.color='#0369a1';errEl.textContent='Signing in...';
+    const res=await apiLogin(u,p);
+    errEl.style.color='';errEl.textContent='';
+    if(res&&!res.ok){errEl.textContent='Invalid credentials.';return;}
+    if(res&&res.ok){
+      if(res.data)applyServerData(res.data);
+      else addLog('🗄 Database is empty — use Backup > Restore to load your data.');
+      usr=users.find(x=>x.username.toUpperCase()===u)||res.user;
+    }
+    if(!res)addLog('⚠ Database unreachable — working offline on local data.');
+  }
+  // Offline / fallback: validate against local users array
+  if(!usr)usr=users.find(x=>x.username.toUpperCase()===u&&x.password===p);
   if(!usr){document.getElementById('authError').textContent='Invalid credentials.';return;}
   currentUser=usr;
   document.getElementById('authScreen').style.display='none';
@@ -3490,6 +3503,8 @@ async function doLogin(){
   },4000);
 }
 function doLogout(){
+  if(apiPending)apiPushNow();
+  apiToken=null;sessionStorage.removeItem('API_TOKEN');
   stopInactivityTimer();   // ← clean up timers & event listeners
   currentUser=null;
   resetUIForNewSession();

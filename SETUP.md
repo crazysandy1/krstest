@@ -1,41 +1,60 @@
-# Cloud storage setup (Vercel Blob + git sync)
+# Database setup on Vercel (Neon Postgres)
 
-How it works:
+## How it works
 
-- `index.html` saves to IndexedDB as before. When the page is served from a URL
-  (not `file://`), every save is also sent to `POST /api/data` after 3 seconds.
-- On load, the app calls `GET /api/data`. If the cloud copy is newer than the
-  local copy, the app uses the cloud copy.
-- `api/data.js` stores the latest JSON in Vercel Blob (`latest/`) and keeps one
-  permanent snapshot per hour (`snapshots/YYYY-MM-DDTHH.json`).
-- `.github/workflows/sync-data.yml` downloads the latest JSON every 6 hours and
-  commits it to `data/latest.json`, so git also holds the full history.
+- The app keeps its data in a Postgres database. Vercel connects the database
+  to the project through environment variables.
+- `POST /api/login` checks the username and password against the users stored
+  in the database. It returns a session token (valid 12 hours) and the latest data.
+- `GET /api/data` and `POST /api/data` read and save the full data document.
+  Both need the session token.
+- In the browser, the app still keeps a local copy in IndexedDB. Every change is
+  sent to the database 2 seconds later.
+- Tables (created automatically on first use):
+  - `app_state`: one row with the latest data.
+  - `app_snapshots`: one permanent copy per hour, for history.
 
 ## 1. Deploy to Vercel
 
-1. Import this GitHub repo in Vercel (framework preset: Other, no build command).
-2. Project > Storage > Create Database > Blob. Connect it to the project. This
-   adds the `BLOB_READ_WRITE_TOKEN` env var.
-3. Project > Settings > Environment Variables: add `SYNC_KEY` with a long random
-   value. Redeploy.
+1. Import the GitHub repo in Vercel. Framework preset: **Other**. No build command.
+2. Open the project, go to **Storage**, click **Create Database**, choose **Neon**
+   (Postgres), and connect it to the project. This adds `DATABASE_URL`.
 
-## 2. Seed the cloud with the existing data (one time)
+## 2. Add environment variables
+
+Project > Settings > Environment Variables:
+
+| Name                 | Value                                                       |
+|----------------------|-------------------------------------------------------------|
+| `AUTH_SECRET`        | Long random string (32+ characters). Signs session tokens.  |
+| `BOOTSTRAP_USER`     | Admin username for the first sign-in, e.g. `ADMIN`.         |
+| `BOOTSTRAP_PASSWORD` | Strong password for that first sign-in.                     |
+
+Generate a random secret in PowerShell:
 
 ```powershell
-$key = "<your SYNC_KEY>"
-Invoke-RestMethod -Method Post -Uri "https://<your-app>.vercel.app/api/data" -Headers @{ "x-sync-key" = $key } -ContentType "application/json" -InFile "data/latest.json"
+[Convert]::ToBase64String((1..32 | ForEach-Object { Get-Random -Maximum 256 }))
 ```
 
-## 3. Enable git sync
+Redeploy after you add the variables.
 
-GitHub repo > Settings > Secrets and variables > Actions. Add:
+## 3. Load your data (one time)
 
-- `APP_URL` = `https://<your-app>.vercel.app` (no trailing slash)
-- `SYNC_KEY` = same value as in Vercel
+1. Open the Vercel URL.
+2. Sign in with `BOOTSTRAP_USER` / `BOOTSTRAP_PASSWORD`. These only work while
+   the database is empty.
+3. Open **Backup**, click **Restore**, and choose your backup JSON file.
+4. The app saves the restored data to the database. The log shows
+   "Saved to database".
 
-Run it now from Actions > "Sync data from Vercel to git" > Run workflow.
+After this, sign in with the users from your backup. The bootstrap login stops
+working because the database now has users.
 
-## 4. Use the app
+## Local development
 
-Open the Vercel URL. The first time, the app asks for the sync key. It stores
-the key in the browser. A wrong key is cleared, and the app asks again on reload.
+```powershell
+npm install
+npx vercel link
+npx vercel env pull .env.local
+npx vercel dev
+```
