@@ -2955,28 +2955,174 @@ async function idbSetData(payload){
 }
 
 // ── Server database (Vercel /api) — active only when served over http(s) ────
+// Live multi-device sync:
+//  * every save is sent to the server ~0.8s later with the version it was based on
+//  * if someone else saved first (HTTP 409), records are merged by id and re-sent
+//  * every 15s (and when the tab regains focus) newer server data is pulled in
 const API_ON=/^https?:$/.test(location.protocol);
+const SYNC_COLLECTIONS=['tenders','lois','bgs','users','pqBids','scrutinies','cpcRecords','coRecords','pnRecords','blacklists'];
+const SYNC_POLL_MS=15000;
 let apiToken=sessionStorage.getItem('API_TOKEN')||null;
-let apiPushTimer=null,apiPending=null;
-async function apiPushNow(){
-  const payload=apiPending;apiPending=null;apiPushTimer=null;
-  if(!payload||!apiToken)return;
+let apiPushTimer=null,apiPending=null,apiPushing=false,apiForceNext=false;
+let syncVersion=null;      // server version our data is based on
+let syncBase=null;         // copy of the server data at syncVersion (merge base)
+let syncPollTimer=null;
+
+function syncSnapshot(){
+  return {tenders,lois,bgs,users,pqBids,scrutinies,cpcRecords,coRecords,pnRecords,blacklists,appSettings};
+}
+function syncClone(o){return JSON.parse(JSON.stringify(o));}
+function syncSetBase(data,version){
+  syncBase=syncClone(Object.fromEntries([...SYNC_COLLECTIONS,'appSettings'].map(k=>[k,data[k]??(k==='appSettings'?{}:[])])));
+  syncVersion=version??null;
+}
+// Three-way merge by record id: local edits win over the base, otherwise take the server
+function syncMergeList(base=[],local=[],server=[]){
+  const key=x=>x&&x.id!=null?String(x.id):JSON.stringify(x);
+  const B=new Map(base.map(x=>[key(x),JSON.stringify(x)]));
+  const L=new Map(local.map(x=>[key(x),x])),S=new Map(server.map(x=>[key(x),x]));
+  const out=[],seen=new Set();
+  const pick=k=>{
+    if(seen.has(k))return;seen.add(k);
+    const b=B.get(k),l=L.get(k),s=S.get(k);
+    const lChanged=b===undefined?l!==undefined:(l===undefined||JSON.stringify(l)!==b);
+    if(lChanged){if(l!==undefined)out.push(l);return;}   // local add / edit / delete wins
+    if(s!==undefined)out.push(s);                        // otherwise server version (incl. remote delete)
+  };
+  for(const x of server)pick(key(x));
+  for(const x of local)pick(key(x));
+  return out;
+}
+function syncMergeObj(base={},local={},server={}){
+  const out={...server};
+  for(const k of new Set([...Object.keys(local),...Object.keys(base)])){
+    if(JSON.stringify(local[k])!==JSON.stringify(base[k])){if(local[k]===undefined)delete out[k];else out[k]=local[k];}
+  }
+  return out;
+}
+function syncApply(data){
+  for(const k of SYNC_COLLECTIONS){
+    const v=Array.isArray(data[k])?data[k]:[];
+    if(k==='users'&&!v.length)continue;
+    switch(k){
+      case 'tenders':tenders=v;break;case 'lois':lois=v;break;case 'bgs':bgs=v;break;case 'users':users=v;break;
+      case 'pqBids':pqBids=v;break;case 'scrutinies':scrutinies=v;break;case 'cpcRecords':cpcRecords=v;break;
+      case 'coRecords':coRecords=v;break;case 'pnRecords':pnRecords=v;break;case 'blacklists':blacklists=v;break;
+    }
+  }
+  if(data.appSettings)appSettings=setNorm(data.appSettings);
+  if(currentUser){const me=users.find(u=>u.id===currentUser.id);if(me)currentUser=me;}
+}
+function syncRefreshView(){
   try{
-    const r=await fetch('/api/data',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiToken},body:JSON.stringify(payload)});
-    if(r.ok){addLog('🗄 Saved to database');return;}
-    if(r.status===401){apiToken=null;sessionStorage.removeItem('API_TOKEN');showToast('Session expired — sign in again to keep saving to the database.','error');}
-    else addLog('❌ Database save failed: HTTP '+r.status+' '+(await r.text()).slice(0,120));
-  }catch(e){addLog('❌ Database save failed: '+e.message);}
+    const sec=(document.querySelector('.section.active')||{}).id?.replace('sec-','');
+    const R={dashboard:()=>renderDashboard(),tenders:()=>{renderTenders();populateTenderFilters();},pqbids:()=>renderPQBids(),
+      scrutiny:()=>renderScrutiny(),cpc:()=>renderCPC(),lois:()=>{renderLOIs();populateTenderFilters();},bgs:()=>{renderBGs();populateBankFilter();},
+      blacklist:()=>renderBlacklist(),cpos:()=>{renderCPOs();populateCPOTenderFilter();},reports:()=>renderReports(),
+      userentries:()=>renderUserEntries(),users:()=>renderUsers()};
+    if(R[sec])R[sec]();
+    applyAppSettings();
+  }catch(e){console.warn('syncRefreshView',e);}
+}
+function syncSetStatus(txt,color){
+  let el=document.getElementById('syncStatus');
+  if(!el){
+    const host=document.getElementById('userLabel');if(!host)return;
+    el=document.createElement('span');el.id='syncStatus';el.style.cssText='margin-left:8px;font-size:11px;font-weight:600;white-space:nowrap';
+    host.after(el);
+  }
+  el.textContent=txt;el.style.color=color||'';
+}
+function syncExpired(){
+  apiToken=null;sessionStorage.removeItem('API_TOKEN');stopSyncPolling();
+  syncSetStatus('● offline','#dc2626');
+  showToast('Session expired — sign out and sign in again to keep saving to the database.','error');
+}
+async function apiPushNow(){
+  if(apiPushTimer){clearTimeout(apiPushTimer);apiPushTimer=null;}
+  if(apiPushing||!apiPending||!apiToken)return;
+  apiPushing=true;
+  let payload=apiPending;apiPending=null;
+  const force=apiForceNext;apiForceNext=false;
+  try{
+    for(let attempt=0;attempt<3;attempt++){
+      syncSetStatus('● saving…','#d97706');
+      const r=await fetch('/api/data',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiToken},
+        body:JSON.stringify({data:payload,baseVersion:force?null:syncVersion})});
+      if(r.ok){
+        const j=await r.json();
+        // Base = what the server now holds, i.e. what we just sent
+        syncSetBase(payload,j.version);
+        syncSetStatus('● saved','#16a34a');addLog('🗄 Saved to database');
+        break;
+      }
+      if(r.status===409){
+        const {current}=await r.json();
+        const local=apiPending||payload;apiPending=null;
+        const merged={...local};
+        for(const k of SYNC_COLLECTIONS)merged[k]=syncMergeList(syncBase?.[k],local[k],current?.[k]);
+        merged.appSettings=syncMergeObj(syncBase?.appSettings,local.appSettings,current?.appSettings);
+        syncSetBase(current,current?.version);
+        syncApply(merged);syncRefreshView();
+        await idbSetData({...merged,version:'4',savedAt:new Date().toISOString(),lastBackupTime});
+        addLog('🔀 Merged changes from another user');
+        payload={...merged,version:'4',savedAt:new Date().toISOString(),lastBackupTime};
+        continue;
+      }
+      if(r.status===401){syncExpired();break;}
+      const t=(await r.text()).slice(0,160);
+      syncSetStatus('● not saved','#dc2626');addLog('❌ Database save failed: HTTP '+r.status+' '+t);
+      showToast('Database save failed (HTTP '+r.status+'). Your change is kept on this device and will retry.','error');
+      apiPending=apiPending||payload;
+      setTimeout(()=>apiPushNow(),10000);
+      break;
+    }
+  }catch(e){
+    syncSetStatus('● not saved','#dc2626');addLog('❌ Database save failed: '+e.message);
+    apiPending=apiPending||payload;
+    setTimeout(()=>apiPushNow(),10000);
+  }finally{
+    apiPushing=false;
+    if(apiPending&&!apiPushTimer)apiPushTimer=setTimeout(apiPushNow,300);
+  }
 }
 function apiPushSoon(payload){
   if(!API_ON||!apiToken)return;
   apiPending=payload;
+  syncSetStatus('● unsaved','#d97706');
   if(apiPushTimer)clearTimeout(apiPushTimer);
-  apiPushTimer=setTimeout(apiPushNow,2000);
+  apiPushTimer=setTimeout(apiPushNow,800);
 }
-window.addEventListener('beforeunload',()=>{
-  if(!apiPending||!apiToken)return;
-  fetch('/api/data',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiToken},body:JSON.stringify(apiPending)}).catch(()=>{});
+// Pull newer server data (another user/device saved)
+async function syncPull(){
+  if(!apiToken||apiPushing||apiPending||document.hidden)return;
+  if(document.querySelector('.modal-overlay.open'))return;   // don't swap data under an open form
+  try{
+    const r=await fetch('/api/data?since='+encodeURIComponent(syncVersion??''),{headers:{'Authorization':'Bearer '+apiToken},cache:'no-store'});
+    if(r.status===204||r.status===404)return;
+    if(r.status===401){syncExpired();return;}
+    if(!r.ok)return;
+    const data=await r.json();
+    if(apiPending||apiPushing||data.version===syncVersion)return;
+    syncApply(data);syncSetBase(data,data.version);
+    await idbSetData({...data,version:'4',lastBackupTime});
+    syncRefreshView();
+    syncSetStatus('● synced','#16a34a');
+    addLog('🔄 Updated with latest changes from database');
+  }catch(e){console.warn('syncPull',e);}
+}
+function startSyncPolling(){
+  stopSyncPolling();
+  syncPollTimer=setInterval(syncPull,SYNC_POLL_MS);
+}
+function stopSyncPolling(){if(syncPollTimer){clearInterval(syncPollTimer);syncPollTimer=null;}}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){if(apiPending)apiPushNow();}   // flush before the tab goes to background
+  else syncPull();
+});
+window.addEventListener('focus',()=>syncPull());
+window.addEventListener('beforeunload',e=>{
+  if(apiPending||apiPushing){apiPushNow();e.preventDefault();e.returnValue='Changes are still being saved to the database.';return e.returnValue;}
 });
 // Returns {ok:true,user,data} | {ok:false} (bad credentials) | null (server unreachable)
 async function apiLogin(username,password){
@@ -2991,11 +3137,8 @@ async function apiLogin(username,password){
   }catch(e){console.warn('apiLogin',e);return null;}
 }
 function applyServerData(data){
-  tenders=data.tenders||[];lois=data.lois||[];bgs=data.bgs||[];
-  if(data.users&&data.users.length)users=data.users;
-  pqBids=data.pqBids||[];scrutinies=data.scrutinies||[];cpcRecords=data.cpcRecords||[];
-  coRecords=data.coRecords||[];pnRecords=data.pnRecords||[];blacklists=data.blacklists||[];
-  if(data.appSettings)appSettings=setNorm(data.appSettings);
+  syncApply(data);
+  syncSetBase(data,data.version);
   idbSetData({...data,version:'4'}).catch(()=>{});
 }
 
@@ -3478,7 +3621,7 @@ async function doLogin(){
     if(res&&!res.ok){errEl.textContent='Invalid credentials.';return;}
     if(res&&res.ok){
       if(res.data)applyServerData(res.data);
-      else addLog('🗄 Database is empty — use Backup > Restore to load your data.');
+      else{syncBase=null;syncVersion=null;addLog('🗄 Database is empty — use Backup > Restore to load your data.');}
       usr=users.find(x=>x.username.toUpperCase()===u)||res.user;
     }
     if(!res)addLog('⚠ Database unreachable — working offline on local data.');
@@ -3494,6 +3637,7 @@ async function doLogin(){
   resetUIForNewSession();
   initFilters();renderDashboard();applyAppSettings();
   startInactivityTimer();   // ← 20-min inactivity lock
+  if(apiToken){startSyncPolling();syncSetStatus('● synced','#16a34a');}
   // Schedule 6h backup check after login
   setTimeout(async()=>{
     if(backupFolderHandle&&(!lastBackupTime||Date.now()-lastBackupTime>=BACKUP_INTERVAL_MS)){
@@ -3502,8 +3646,9 @@ async function doLogin(){
     }
   },4000);
 }
-function doLogout(){
-  if(apiPending)apiPushNow();
+async function doLogout(){
+  if(apiPending||apiPushing){try{await apiPushNow();}catch(_){}}
+  stopSyncPolling();syncBase=null;syncVersion=null;
   apiToken=null;sessionStorage.removeItem('API_TOKEN');
   stopInactivityTimer();   // ← clean up timers & event listeners
   currentUser=null;
@@ -8767,6 +8912,7 @@ async function quickRestoreLatest(){
 
 // ── Common restore data applier ───────────────────────────────────────────────
 function applyRestoreData(data){
+  apiForceNext=true;   // a restore replaces the database copy instead of merging into it
   tenders=data.tenders;lois=data.lois;bgs=data.bgs;
   if(data.users&&data.users.length>0)users=data.users;
   if(data.pqBids){pqBids=data.pqBids;}
