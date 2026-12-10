@@ -2954,11 +2954,50 @@ async function idbSetData(payload){
   });
 }
 
+// ── Cloud sync (Vercel /api/data) — active only when served over http(s) ────
+const CLOUD_ON=/^https?:$/.test(location.protocol);
+let cloudPushTimer=null,cloudPending=null;
+function cloudKey(){
+  let k=localStorage.getItem('CLOUD_SYNC_KEY');
+  if(!k&&CLOUD_ON){k=(prompt('Enter cloud sync key (SYNC_KEY) to enable cloud storage:')||'').trim();if(k)localStorage.setItem('CLOUD_SYNC_KEY',k);}
+  return k;
+}
+async function cloudPull(){
+  if(!CLOUD_ON)return null;
+  const k=cloudKey();if(!k)return null;
+  try{
+    const r=await fetch('/api/data',{headers:{'x-sync-key':k},cache:'no-store'});
+    if(r.status===401){localStorage.removeItem('CLOUD_SYNC_KEY');showToast&&showToast('Cloud sync key wrong — reload to re-enter.','error');return null;}
+    if(!r.ok)return null;
+    return await r.json();
+  }catch(e){console.warn('cloudPull',e);return null;}
+}
+async function cloudPushNow(){
+  const payload=cloudPending;cloudPending=null;cloudPushTimer=null;
+  const k=localStorage.getItem('CLOUD_SYNC_KEY');if(!payload||!k)return;
+  try{
+    const r=await fetch('/api/data',{method:'POST',headers:{'Content-Type':'application/json','x-sync-key':k},body:JSON.stringify(payload)});
+    addLog(r.ok?'☁ Saved to cloud':'❌ Cloud save failed: HTTP '+r.status);
+  }catch(e){addLog('❌ Cloud save failed: '+e.message);}
+}
+function cloudPushSoon(payload){
+  if(!CLOUD_ON)return;
+  cloudPending=payload;
+  if(cloudPushTimer)clearTimeout(cloudPushTimer);
+  cloudPushTimer=setTimeout(cloudPushNow,3000);
+}
+window.addEventListener('beforeunload',()=>{
+  if(!cloudPending)return;
+  const k=localStorage.getItem('CLOUD_SYNC_KEY');if(!k)return;
+  fetch('/api/data',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','x-sync-key':k},body:JSON.stringify(cloudPending)}).catch(()=>{});
+});
+
 // ── Core save / load — IndexedDB primary store ──────────────────────────────
 async function saveData(){
   try{
     const payload={version:'4',savedAt:new Date().toISOString(),lastBackupTime,tenders,lois,bgs,users,pqBids,scrutinies,cpcRecords,coRecords,pnRecords,blacklists,appSettings};
     await idbSetData(payload);
+    cloudPushSoon(payload);
     lastSaveTime=Date.now();
     updateStorageBar();
     return true;
@@ -3256,7 +3295,16 @@ function startAutoBackupTimer(){
 window.addEventListener('load',async()=>{
   setMsg('Loading data...');
   try{
-    const data=await loadFromStorage();
+    let data=await loadFromStorage();
+    // Cloud copy wins when it is newer than the local copy (or local is empty)
+    setMsg('Checking cloud...');
+    const cloud=await cloudPull();
+    if(cloud&&Array.isArray(cloud.tenders)){
+      const ts=d=>Date.parse(d?.savedAt||d?.exportedAt||0)||0;
+      if(!data||!data.tenders?.length||ts(cloud)>ts(data)){
+        data=cloud;await idbSetData(cloud);addLog('☁ Loaded latest data from cloud');
+      }
+    }
     if(data&&(data.tenders?.length>0||data.lois?.length>0||data.bgs?.length>0||data.users?.length>0)){
       // Normal load — IDB has data
       tenders=data.tenders||[];lois=data.lois||[];bgs=data.bgs||[];users=data.users||[];
